@@ -1,5 +1,13 @@
 # Historial de cambios
 
+## 0.7.9
+
+- Fix `"YouTube did not provide a compatible audio stream. Please retry"` (`AUDIO_LOOKUP_FAILED`) across both direct playback and Cast (GitHub Issue #4):
+  - Bundle verified official **yt-dlp 2026.11.23**, resolving the late-November 2026 YouTube player JS challenge failure (`TypeError: a.addOnDisposeCallback is not a function` on players `05a4ffc0`/`b485e332`/`b17b74e6`/`92eef845`) and the deprecated `tv` client (`The page needs to be reloaded`).
+  - Fix automatic background `yt-dlp` updates on SteamOS inside Decky Loader's PyInstaller Python environment: build an explicit TLS `SSLContext` using SteamOS system CA bundles (`/etc/ssl/certs/ca-certificates.crt`) or `certifi` so `urllib.request.urlopen` no longer fails with `SSLCertVerificationError` (`URLError`), and strip PyInstaller `PYTHONHOME` / `SSL_CERT_FILE` leakage when probing or executing system `python3`.
+  - Upgrade the extraction fallback in both `main.py` and `backend/src/ytdlp.ts` from the broken `tv,ios,mweb` client list to `youtube:player_client=tv_samsung,visionos,ios_producer` (`bestaudio[ext=m4a]/bestaudio/best[protocol^=http]`) and strip `--cookies` on fallback so JS-less clients (`visionos`, `ios_producer`) are not skipped by `yt-dlp`'s `SUPPORTS_COOKIES` filter when YouTube enables SABR-only experiments or alters web player JS challenges.
+  - Keep `yt-dlp` diagnostic warnings on `stderr` (`--no-progress` instead of `--no-warnings -q`) so signature/SABR warnings trigger recovery and force-check for stable extractor updates when needed.
+
 ## 0.7.8
 
 - Overhaul the visual design with **Material 3 Expressive** foundations (`14px`–`22px` squircle containers, `999px` pill actions, dynamic tonal surfaces derived from cover artwork palettes, and `cubic-bezier(0.2, 0, 0, 1)` motion curves).

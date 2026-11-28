@@ -110,6 +110,37 @@ describe('extractAudioInfo', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('retries without cookies using JS-less fallback clients when signed-in extraction hits a format or challenge error', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'ytm-fallback-test-'));
+    try {
+      const auth = join(directory, 'browser.json');
+      writeFileSync(auth, JSON.stringify({ cookie: 'SID=synthetic' }));
+      vi.stubEnv('YTCAST_BROWSER_AUTH_FILE', auth);
+
+      const failProc = new EventEmitter() as any;
+      failProc.stdout = Readable.from(['']);
+      failProc.stderr = Readable.from(['WARNING: [youtube] song: Signature solving failed\nERROR: [youtube] song: Requested format is not available']);
+      setTimeout(() => failProc.emit('close', 1), 10);
+
+      mockSpawn
+        .mockReturnValueOnce(failProc)
+        .mockReturnValueOnce(createMockProcess(sampleYtdlpOutput, 0));
+
+      const result = await extractAudioInfo('dQw4w9WgXcQ', '/path/to/yt-dlp');
+      expect(result.url).toContain('googlevideo.com');
+      expect(mockSpawn).toHaveBeenCalledTimes(2);
+      const firstArgs = mockSpawn.mock.calls[0][1] as string[];
+      const secondArgs = mockSpawn.mock.calls[1][1] as string[];
+      expect(firstArgs).toContain('--cookies');
+      expect(secondArgs).not.toContain('--cookies');
+      expect(secondArgs).toContain('youtube:player_client=tv_samsung,visionos,ios_producer');
+      expect(existsSync(firstArgs[1])).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('distinguishes global engine/provider failures from an unavailable song', () => {
     expect(classifyAudioFailure('HTTP Error 429: Too Many Requests').code).toBe('YOUTUBE_BLOCKED');
     expect(classifyAudioFailure('Sign in to confirm you are not a bot').code).toBe('YOUTUBE_VERIFICATION');

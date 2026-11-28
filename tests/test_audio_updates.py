@@ -133,7 +133,20 @@ class AudioUpdateTests(unittest.TestCase):
         if not bundled.exists():
             self.skipTest('Runtime fetched by the packaging/CI smoke check')
         runtime.stage_extractor(bundled, self.path)
-        self.assertEqual(runtime.version(self.path), (2026, 8, 19))
+        self.assertEqual(runtime.version(self.path), (2026, 11, 23))
+
+    def test_ssl_context_and_probe_strip_pyinstaller_env(self):
+        ctx = runtime.ssl_context()
+        self.assertIsNotNone(ctx)
+        captured_env = {}
+        def fake_run(cmd, **kwargs):
+            captured_env.update(kwargs.get('env') or {})
+            return Mock(returncode=0)
+        with patch.dict('os.environ', {'PYTHONHOME': '/tmp/_MEI123', 'LD_LIBRARY_PATH': '/tmp/_MEI123', 'SSL_CERT_FILE': '/tmp/_MEI123/cert.pem'}), \
+             patch.object(runtime.subprocess, 'run', side_effect=fake_run):
+            runtime._probe(self.path, 'node')
+        for key in ('PYTHONHOME', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR'):
+            self.assertNotIn(key, captured_env)
 
     def test_direct_extraction_uses_imported_session_and_cleans_the_jar(self):
         from types import SimpleNamespace
@@ -287,13 +300,20 @@ class AudioFailurePlaybackTests(unittest.IsolatedAsyncioTestCase):
         def fake_run(cmd, **kwargs):
             cmds.append(list(cmd))
             if len(cmds) == 1:
-                return SimpleNamespace(returncode=1, stdout='', stderr='ERROR: [youtube] song: Requested format is not available')
+                return SimpleNamespace(returncode=1, stdout='', stderr='WARNING: [youtube] song: Signature solving failed\nERROR: [youtube] song: Requested format is not available')
             return SimpleNamespace(returncode=0, stdout='https://audio.test/fallback-ok\n', stderr='')
         with tempfile.TemporaryDirectory() as tmp:
             fake_ytdlp = Path(tmp) / 'yt-dlp'
             fake_ytdlp.write_bytes(b'stub')
-            with patch.object(module, 'YTDLP_BIN', str(fake_ytdlp)), patch.object(module.subprocess, 'run', side_effect=fake_run):
+            headers = Path(tmp) / 'browser.json'
+            headers.write_text(json.dumps({'cookie': 'SID=synthetic; __Secure-3PAPISID=synthetic-key'}))
+            with patch.object(module, 'BROWSER_AUTH_FILE', str(headers)), \
+                 patch.object(module, 'YTDLP_BIN', str(fake_ytdlp)), \
+                 patch.object(module, 'check_for_update'), \
+                 patch.object(module.subprocess, 'run', side_effect=fake_run):
                 url = plugin._get_streaming_url('song')
         self.assertEqual(url, 'https://audio.test/fallback-ok')
         self.assertEqual(len(cmds), 2)
-        self.assertIn('youtube:player_client=tv,ios,mweb', cmds[1])
+        self.assertIn('--cookies', cmds[0])
+        self.assertNotIn('--cookies', cmds[1])
+        self.assertIn('youtube:player_client=tv_samsung,visionos,ios_producer', cmds[1])

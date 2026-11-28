@@ -5,7 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +18,46 @@ import zipfile
 _LOCK = threading.Lock()
 _API = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
 _VERSION = re.compile(r'\d{4}\.\d{2}\.\d{2}(?:\.\d+)?')
+FALLBACK_PLAYER_CLIENTS = 'youtube:player_client=tv_samsung,visionos,ios_producer'
+FALLBACK_FORMAT_SELECTOR = 'bestaudio[ext=m4a]/bestaudio/best[protocol^=http]'
+_RECOVERABLE_TOKENS = (
+    'requested format is not available',
+    'signature',
+    'nsig',
+    'challenge',
+    'sabr',
+    'drm protected',
+    'reloaded',
+    'no video formats',
+    'please sign in',
+    'unable to extract',
+)
+
+
+def is_recoverable_format_error(stderr):
+    text = str(stderr or '').lower()
+    return any(token in text for token in _RECOVERABLE_TOKENS)
+
+
+def ssl_context():
+    """Build a TLS context that works inside Decky Loader's PyInstaller Python on SteamOS."""
+    for cafile in (
+        '/etc/ssl/certs/ca-certificates.crt',
+        '/etc/ca-certificates/extracted/tls-ca-bundle.pem',
+    ):
+        if os.path.isfile(cafile):
+            try:
+                return ssl.create_default_context(cafile=cafile)
+            except ssl.SSLError:
+                pass
+    try:
+        import certifi
+        ca = certifi.where()
+        if ca and os.path.isfile(ca):
+            return ssl.create_default_context(cafile=ca)
+    except Exception:
+        pass
+    return ssl.create_default_context()
 
 
 @contextmanager
@@ -120,8 +163,9 @@ def stage_extractor(source, destination):
 
 
 def _download(url, limit):
-    request = urllib.request.Request(url, headers={'User-Agent': 'YouTube-Music-for-Steam', 'Accept': 'application/vnd.github+json'})
-    with urllib.request.urlopen(request, timeout=12) as response:
+    accept = 'application/vnd.github+json' if url.startswith('https://api.github.com/') else '*/*'
+    request = urllib.request.Request(url, headers={'User-Agent': 'YouTube-Music-for-Steam', 'Accept': accept})
+    with urllib.request.urlopen(request, timeout=15, context=ssl_context()) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
         raise ValueError('Update response exceeded its size limit')
@@ -135,13 +179,14 @@ def _probe(candidate, node):
               'from yt_dlp.utils._jsruntime import NodeJsRuntime;'
               'i=NodeJsRuntime(sys.argv[2]).info;sys.exit(0 if i and i.supported else 1)')
     env = os.environ.copy()
-    env.pop('LD_LIBRARY_PATH', None)
-    env.pop('PYTHONPATH', None)
-    subprocess.run(['python3', '-c', script, str(candidate), str(node)],
+    for key in ('LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR'):
+        env.pop(key, None)
+    python_exe = shutil.which('python3') or sys.executable
+    subprocess.run([python_exe, '-c', script, str(candidate), str(node)],
                    env=env, capture_output=True, timeout=12, check=True)
 
 
-def check_for_update(destination, node, now=None):
+def check_for_update(destination, node, now=None, force=False):
     """Check stable releases daily; retry failed checks after an hour, keeping audio usable."""
     destination = Path(destination)
     state_path = destination.with_name('update-state.json')
@@ -153,7 +198,8 @@ def check_for_update(destination, node, now=None):
             state = {}
         if not isinstance(state, dict) or type(state.get('checked')) not in (int, float):
             state = {}
-        if 'checked' in state and 0 <= now - state['checked'] < (86400 if state.get('ok') else 3600):
+        ttl = 600 if force else (86400 if state.get('ok') else 3600)
+        if 'checked' in state and 0 <= now - state['checked'] < ttl:
             return {**state, 'status': 'cached'}
         temporary = None
         try:
@@ -174,7 +220,7 @@ def check_for_update(destination, node, now=None):
                 expected = next(line.split()[0] for line in sums.splitlines() if len(line.split()) == 2 and line.split()[1].lstrip('*') == 'yt-dlp')
                 if not re.fullmatch(r'[0-9a-f]{64}', expected):
                     raise ValueError('Invalid release checksum')
-                data = _download(base + 'yt-dlp', 20 * 1024 * 1024)
+                data = _download(base + 'yt-dlp', 32 * 1024 * 1024)
                 digest = hashlib.sha256(data).hexdigest()
                 if digest != expected or (asset.get('digest') and asset['digest'] != 'sha256:' + digest):
                     raise ValueError('Release checksum mismatch')

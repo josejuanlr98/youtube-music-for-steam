@@ -47,10 +47,13 @@ export function extractAudioInfo(videoId: string, ytdlpPath: string): Promise<Au
       reject(new AudioLookupError('The audio engine needs Node 22 or newer. Reinstall the current plugin ZIP.', 'RUNTIME_UNSUPPORTED'));
       return;
     }
-    // Strip LD_LIBRARY_PATH and PYTHONPATH to avoid conflicts with
-    // Decky Loader's environment overriding PyInstaller's bundled libraries
+    // Strip LD_LIBRARY_PATH, PYTHONPATH and PYTHONHOME to avoid conflicts with
+    // Decky Loader's PyInstaller environment overriding system Python/OpenSSL
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete cleanEnv.PYTHONHOME;
+    if (cleanEnv.SSL_CERT_FILE?.includes('_MEI')) delete cleanEnv.SSL_CERT_FILE;
     const env = {
-      ...process.env,
+      ...cleanEnv,
       LD_LIBRARY_PATH: '',
       PYTHONPATH: '',
       XDG_CACHE_HOME: process.env.YTCAST_CACHE_DIR || '/tmp/youtube-music-cast-receiver/cache',
@@ -83,14 +86,16 @@ export function extractAudioInfo(videoId: string, ytdlpPath: string): Promise<Au
     });
 
     proc.on('close', (code) => {
-      if (code !== 0 && /requested format is not available|signature extraction failed|nsig extraction failed|sabr|drm protected/i.test(stderr)) {
+      if (code !== 0 && /requested format is not available|signature|nsig|challenge|sabr|drm protected|reloaded|no video formats|please sign in|unable to extract/i.test(stderr)) {
         try {
+          // Omit --cookies on fallback so JS-less clients (visionos, ios_producer)
+          // are not skipped by yt-dlp's SUPPORTS_COOKIES filter during SABR or JS rollouts.
           const retryProc = spawn(
             ytdlpPath,
-            [...session.args, '--ignore-config', '--socket-timeout', '15', '--retries', '1',
+            ['--ignore-config', '--socket-timeout', '15', '--retries', '1',
               '--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github',
-              '--extractor-args', 'youtube:player_client=tv,ios,mweb',
-              '-f', 'bestaudio[ext=m4a]/bestaudio', '-j', '--no-playlist', '--', videoId],
+              '--extractor-args', 'youtube:player_client=tv_samsung,visionos,ios_producer',
+              '-f', 'bestaudio[ext=m4a]/bestaudio/best[protocol^=http]', '-j', '--no-playlist', '--', videoId],
             { stdio: ['ignore', 'pipe', 'pipe'], env }
           );
           let retryOut = '', retryErr = '';

@@ -18,7 +18,18 @@ import sys
 _PY_MODULES = os.path.join(decky.DECKY_PLUGIN_DIR, "py_modules")
 if _PY_MODULES not in sys.path:
     sys.path.insert(0, _PY_MODULES)
-from ytm_audio_runtime import AudioLookupError, audio_failure as _audio_failure, atomic_write, stage_extractor, check_for_update, audio_cookies
+from ytm_audio_runtime import (
+    AudioLookupError,
+    FALLBACK_FORMAT_SELECTOR,
+    FALLBACK_PLAYER_CLIENTS,
+    audio_failure as _audio_failure,
+    atomic_write,
+    stage_extractor,
+    check_for_update,
+    audio_cookies,
+    is_recoverable_format_error,
+    ssl_context as _ssl_context,
+)
 BROWSER_AUTH_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "browser.json")
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 CAST_SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "cast-settings.json")
@@ -121,7 +132,7 @@ class Plugin:
 
             def fetch():
                 request = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(request, timeout=8) as response:
+                with urllib.request.urlopen(request, timeout=8, context=_ssl_context()) as response:
                     final = urllib.parse.urlparse(response.geturl())
                     final_host = (final.hostname or '').lower()
                     if final.scheme != 'https' or not (
@@ -802,9 +813,14 @@ class Plugin:
             env = os.environ.copy()
             # Add our py_modules to PYTHONPATH so the subprocess can find yt-dlp
             env['PYTHONPATH'] = _PY_MODULES + ':' + env.get('PYTHONPATH', '')
-            # Strip LD_LIBRARY_PATH to avoid Decky's bundled OpenSSL conflicting
-            # with the system Python's ssl module (same fix as Deckify)
+            # Strip LD_LIBRARY_PATH and PYTHONHOME to avoid Decky's PyInstaller
+            # OpenSSL / stdlib conflicting with the system Python running yt-dlp
             env.pop('LD_LIBRARY_PATH', None)
+            env.pop('PYTHONHOME', None)
+            if '_MEI' in env.get('SSL_CERT_FILE', ''):
+                env.pop('SSL_CERT_FILE', None)
+                if os.path.isfile('/etc/ssl/certs/ca-certificates.crt'):
+                    env['SSL_CERT_FILE'] = '/etc/ssl/certs/ca-certificates.crt'
             env['XDG_CACHE_HOME'] = YTDLP_CACHE_DIR
             node = NODE_BIN if os.path.exists(NODE_BIN) else NODE_BIN_SRC
             self._check_audio_runtime(node, env)
@@ -812,15 +828,16 @@ class Plugin:
             # Prefer the bundled/staged standalone yt-dlp. This keeps local
             # playback on the same current extractor as Cast playback and avoids
             # SteamOS Python environments carrying an obsolete yt-dlp module.
-            ytdlp = YTDLP_BIN if os.path.exists(YTDLP_BIN) else None
-            command = ([ytdlp] if ytdlp else ['python3', '-m', 'yt_dlp']) + [
+            ytdlp = YTDLP_BIN if os.path.exists(YTDLP_BIN) else (YTDLP_BIN_SRC if os.path.exists(YTDLP_BIN_SRC) else None)
+            base_args = ([ytdlp] if ytdlp else ['python3', '-m', 'yt_dlp']) + [
                 '--ignore-config', '--socket-timeout', '15', '--retries', '1',
                 '--js-runtimes', 'node:' + node,
                 '--remote-components', 'ejs:github',
+                '--no-progress',
                 '--print', 'urls',
+            ]
+            command = list(base_args) + [
                 '-f', 'bestaudio[ext=m4a]/bestaudio',
-                '--no-warnings',
-                '-q',
                 '--no-playlist',
                 f'https://music.youtube.com/watch?v={video_id}',
             ]
@@ -832,18 +849,18 @@ class Plugin:
                 result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=25)
                 url = (result.stdout or '').strip().splitlines()[0] if (result.stdout or '').strip() else ''
                 stderr_lower = (result.stderr or '').lower()
-                if (result.returncode != 0 or not url.startswith('http')) and any(
-                    token in stderr_lower for token in (
-                        'requested format is not available',
-                        'signature extraction failed',
-                        'nsig extraction failed',
-                        'sabr',
-                        'drm protected',
-                    )
-                ):
-                    fallback_cmd = list(command)
-                    fallback_cmd[-1:-1] = ['--extractor-args', 'youtube:player_client=tv,ios,mweb']
-                    fallback_cmd[-1] = f'https://www.youtube.com/watch?v={video_id}'
+                if (result.returncode != 0 or not url.startswith('http')) and is_recoverable_format_error(stderr_lower):
+                    if any(tok in stderr_lower for tok in ('signature', 'nsig', 'challenge', 'addondisposecallback')) and os.path.exists(YTDLP_BIN):
+                        threading.Thread(target=check_for_update, args=(YTDLP_BIN, node), kwargs={'force': True}, daemon=True).start()
+                    # Strip --cookies on fallback so JS-less clients (visionos, ios_producer)
+                    # are not skipped by yt-dlp's SUPPORTS_COOKIES filter when YouTube rolls
+                    # out SABR-only or new web player JS challenges.
+                    fallback_cmd = list(base_args) + [
+                        '--extractor-args', FALLBACK_PLAYER_CLIENTS,
+                        '-f', FALLBACK_FORMAT_SELECTOR,
+                        '--no-playlist',
+                        f'https://www.youtube.com/watch?v={video_id}',
+                    ]
                     result = subprocess.run(fallback_cmd, capture_output=True, text=True, env=env, timeout=25)
                     url = (result.stdout or '').strip().splitlines()[0] if (result.stdout or '').strip() else ''
 
