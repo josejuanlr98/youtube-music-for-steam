@@ -27,6 +27,11 @@ let settings: NotificationSettings = { connections:true, tracks:true, connection
 let ready = false;
 let fullscreenReaders = 0;
 let dismissVisible: (() => void) | undefined;
+let systemToastSender: ((title: string, detail: string) => void) | undefined;
+
+export function showSystemToast(title: string, detail: string) {
+  systemToastSender?.(title, detail);
+}
 const panels = new Set<HTMLElement>();
 export function registerNotificationPanel(element: HTMLElement) {
   panels.add(element);
@@ -126,6 +131,27 @@ export function initNotifications() {
   const active = new Set<ReturnType<typeof toaster.toast>>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
   dismissVisible = () => { active.forEach(item => item.dismiss()); active.clear(); };
+  systemToastSender = (title: string, detail: string) => {
+    if (!alive || fullscreenReaders > 0) return;
+    try {
+      ensureSoundPatch();
+      const payload = {
+        title: toastTitle(title),
+        body: toastDetail(detail),
+        logo: notificationLogo(),
+        playSound: false,
+        ytmNotification: true,
+        duration: 6500,
+        showToast: true,
+        showNewIndicator: false,
+      };
+      const item = sendToast(payload);
+      if (!item || typeof item.dismiss !== 'function') return;
+      active.add(item);
+      const timer = setTimeout(() => { active.delete(item); timers.delete(timer); }, 7000);
+      timers.add(timer);
+    } catch (error) { console.warn('[YTM] System notification unavailable', error); }
+  };
   const toast = (data: Parameters<typeof toaster.toast>[0]) => {
     if (!alive || !ready || notificationsSuppressed()) return;
     try {
@@ -158,5 +184,5 @@ export function initNotifications() {
     }),
   ];
   void loadNotificationSettings().catch(error => console.warn('[YTM] Could not load notification preferences', error));
-  return () => { alive = false; ready = false; quietPlayback.clear(); dismissVisible = undefined; removers.forEach(remove => remove()); timers.forEach(clearTimeout); active.forEach(item => item.dismiss()); if (soundPatch && soundPatchInstalled(soundPatch)) soundPatch.unpatch(); };
+  return () => { alive = false; ready = false; quietPlayback.clear(); dismissVisible = undefined; systemToastSender = undefined; removers.forEach(remove => remove()); timers.forEach(clearTimeout); active.forEach(item => item.dismiss()); if (soundPatch && soundPatchInstalled(soundPatch)) soundPatch.unpatch(); };
 }

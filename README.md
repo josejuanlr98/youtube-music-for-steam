@@ -90,7 +90,7 @@ When Decky loads the plugin, including after a SteamOS reboot, the receiver perf
 
 ## Audio engine and automatic updates
 
-Version **0.7.9** updates the bundled extractor and fixes audio extraction failures caused by late-November 2026 YouTube player JS challenge and client changes. The installer now bundles verified official **Node 22.23.3**, **yt-dlp 2026.11.23** and **ytmusicapi 1.12.3**. The latter includes upstream playlist, search and parser fixes. See the [yt-dlp runtime requirements](https://github.com/yt-dlp/yt-dlp/wiki/EJS) and [ytmusicapi release notes](https://github.com/sigma67/ytmusicapi/releases/tag/1.12.3).
+Version **0.8.0** resolves mid-December 2026 YouTube stream `HTTP 403` errors and introduces **Automatic Plugin Self-Updates** from GitHub Releases. The installer bundles verified official **Node 22.23.3**, **yt-dlp 2026.12.12** and **ytmusicapi 1.12.3**. See the [yt-dlp runtime requirements](https://github.com/yt-dlp/yt-dlp/wiki/EJS) and [ytmusicapi release notes](https://github.com/sigma67/ytmusicapi/releases/tag/1.12.3).
 
 Library authentication and audio extraction previously used separate paths: importing a session authenticated the catalogue, but the extractor still requested audio anonymously. Direct playback and Cast now pass the imported YouTube session to the extractor when one exists. Cast without a plugin sign-in still uses anonymous extraction.
 

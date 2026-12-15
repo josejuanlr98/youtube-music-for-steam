@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { extractAudioInfo, classifyAudioFailure } from '../src/ytdlp.js';
+import { extractAudioInfo, classifyAudioFailure, probeStreamUrl, DIRECT_AUDIO_FORMAT, PRIMARY_PLAYER_CLIENTS } from '../src/ytdlp.js';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
@@ -42,25 +42,41 @@ describe('extractAudioInfo', () => {
     vi.unstubAllEnvs();
   });
 
-  it('passes the imported session through a private file and removes it after extraction', async () => {
+  it('passes the imported session through a private file on authenticated Stage 2 and removes it after extraction', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ytm-extraction-test-'));
     try {
       const auth = join(directory, 'browser.json');
       writeFileSync(auth, JSON.stringify({cookie:'SID=synthetic'}));
       vi.stubEnv('YTCAST_BROWSER_AUTH_FILE', auth);
-      mockSpawn.mockReturnValue(createMockProcess(sampleYtdlpOutput));
-      const pending = extractAudioInfo('song', '/path/to/yt-dlp');
-      const args = mockSpawn.mock.calls[0][1] as string[];
-      expect(args[0]).toBe('--cookies');
-      expect(existsSync(args[1])).toBe(true);
-      expect(args.join(' ')).not.toContain('synthetic');
-      await pending;
-      expect(existsSync(args[1])).toBe(false);
+
+      let stage2CookieFile = '';
+      mockSpawn.mockImplementation((_cmd, args) => {
+        const argList = args as string[];
+        if (mockSpawn.mock.calls.length === 1) {
+          expect(argList).not.toContain('--cookies');
+          expect(argList).toContain(PRIMARY_PLAYER_CLIENTS);
+          const failProc = new EventEmitter() as any;
+          failProc.stdout = Readable.from(['']);
+          failProc.stderr = Readable.from(['ERROR: [youtube] song: Sign in to confirm your age']);
+          setTimeout(() => failProc.emit('close', 1), 5);
+          return failProc;
+        }
+        expect(argList[0]).toBe('--cookies');
+        stage2CookieFile = argList[1];
+        expect(existsSync(stage2CookieFile)).toBe(true);
+        expect(argList.join(' ')).not.toContain('synthetic');
+        return createMockProcess(sampleYtdlpOutput, 0);
+      });
+
+      await extractAudioInfo('song', '/path/to/yt-dlp');
+      expect(mockSpawn).toHaveBeenCalledTimes(2);
+      expect(stage2CookieFile).not.toBe('');
+      expect(existsSync(stage2CookieFile)).toBe(false);
     } finally { vi.unstubAllEnvs(); rmSync(directory, {recursive:true, force:true}); }
   });
 
-  it('extracts audio info from yt-dlp JSON output', async () => {
-    mockSpawn.mockReturnValue(createMockProcess(sampleYtdlpOutput));
+  it('extracts audio info from yt-dlp JSON output using direct JS-less primary stage', async () => {
+    mockSpawn.mockImplementation(() => createMockProcess(sampleYtdlpOutput));
 
     const result = await extractAudioInfo('dQw4w9WgXcQ', '/path/to/yt-dlp');
 
@@ -73,28 +89,29 @@ describe('extractAudioInfo', () => {
       url: 'https://rr4---sn-example.googlevideo.com/videoplayback?expire=...',
     });
 
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
     expect(mockSpawn).toHaveBeenCalledWith(
       '/path/to/yt-dlp',
-      ['--ignore-config', '--socket-timeout', '15', '--retries', '1', '--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github', '-f', 'bestaudio[ext=m4a]/bestaudio', '-j', '--no-playlist', '--', 'dQw4w9WgXcQ'],
+      ['--ignore-config', '--socket-timeout', '15', '--retries', '1', '--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github', '--extractor-args', PRIMARY_PLAYER_CLIENTS, '-f', DIRECT_AUDIO_FORMAT, '-j', '--no-playlist', '--', 'dQw4w9WgXcQ'],
       expect.objectContaining({ stdio: ['ignore', 'pipe', 'pipe'] })
     );
   });
 
   it('rejects when yt-dlp exits with non-zero code', async () => {
-    mockSpawn.mockReturnValue(createMockProcess('', 1));
+    mockSpawn.mockImplementation(() => createMockProcess('', 1));
 
     await expect(extractAudioInfo('bad-id', '/path/to/yt-dlp'))
       .rejects.toMatchObject({code:'AUDIO_LOOKUP_FAILED', unavailable:false});
   });
 
   it('rejects when JSON output is invalid', async () => {
-    mockSpawn.mockReturnValue(createMockProcess('not json'));
+    mockSpawn.mockImplementation(() => createMockProcess('not json'));
 
     await expect(extractAudioInfo('test', '/path/to/yt-dlp'))
       .rejects.toThrow();
   });
   it('rejects missing audio URLs rather than reporting successful playback', async () => {
-    mockSpawn.mockReturnValue(createMockProcess(JSON.stringify({id:'song', title:'Song'})));
+    mockSpawn.mockImplementation(() => createMockProcess(JSON.stringify({id:'song', title:'Song'})));
     await expect(extractAudioInfo('song', '/path/to/yt-dlp')).rejects.toThrow('No playable audio URL');
   });
   it('terminates hung extraction after a bounded wait', async () => {
@@ -110,35 +127,18 @@ describe('extractAudioInfo', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('retries without cookies using JS-less fallback clients when signed-in extraction hits a format or challenge error', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'ytm-fallback-test-'));
-    try {
-      const auth = join(directory, 'browser.json');
-      writeFileSync(auth, JSON.stringify({ cookie: 'SID=synthetic' }));
-      vi.stubEnv('YTCAST_BROWSER_AUTH_FILE', auth);
-
-      const failProc = new EventEmitter() as any;
-      failProc.stdout = Readable.from(['']);
-      failProc.stderr = Readable.from(['WARNING: [youtube] song: Signature solving failed\nERROR: [youtube] song: Requested format is not available']);
-      setTimeout(() => failProc.emit('close', 1), 10);
-
-      mockSpawn
-        .mockReturnValueOnce(failProc)
-        .mockReturnValueOnce(createMockProcess(sampleYtdlpOutput, 0));
-
-      const result = await extractAudioInfo('dQw4w9WgXcQ', '/path/to/yt-dlp');
-      expect(result.url).toContain('googlevideo.com');
-      expect(mockSpawn).toHaveBeenCalledTimes(2);
-      const firstArgs = mockSpawn.mock.calls[0][1] as string[];
-      const secondArgs = mockSpawn.mock.calls[1][1] as string[];
-      expect(firstArgs).toContain('--cookies');
-      expect(secondArgs).not.toContain('--cookies');
-      expect(secondArgs).toContain('youtube:player_client=tv_samsung,visionos,ios_producer');
-      expect(existsSync(firstArgs[1])).toBe(false);
-    } finally {
-      vi.unstubAllEnvs();
-      rmSync(directory, { recursive: true, force: true });
-    }
+  it('rejects unplayable HLS m3u8 manifest URLs in probeStreamUrl and falls back to Stage 2', async () => {
+    expect(await probeStreamUrl('https://manifest.googlevideo.com/api/manifest/hls_playlist/id/1/index.m3u8', false)).toBe(false);
+    const hlsOutput = JSON.stringify({
+      ...JSON.parse(sampleYtdlpOutput),
+      url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/id/1/index.m3u8',
+    });
+    mockSpawn
+      .mockImplementationOnce(() => createMockProcess(hlsOutput, 0))
+      .mockImplementationOnce(() => createMockProcess(sampleYtdlpOutput, 0));
+    const result = await extractAudioInfo('dQw4w9WgXcQ', '/path/to/yt-dlp');
+    expect(mockSpawn).toHaveBeenCalledTimes(2);
+    expect(result.url).toContain('rr4---sn-example.googlevideo.com');
   });
 
   it('distinguishes global engine/provider failures from an unavailable song', () => {

@@ -84,6 +84,199 @@ type AuthState = { authenticated: boolean };
 
 type NetworkState = { uuid: string | null; name: string | null; trusted: boolean };
 
+type PluginUpdateSnapshot = {
+  currentVersion: string;
+  latestVersion: string;
+  stagedVersion: string;
+  notifiedVersion: string;
+  status: 'up_to_date' | 'checking' | 'update_available' | 'downloading' | 'staged_for_restart' | 'error';
+  autoUpdate: boolean;
+  notifyUpdates: boolean;
+  lastChecked: number;
+  error: string;
+  releaseUrl: string;
+  ytdlpVersion: string;
+};
+
+const UpdatesContent = () => {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<PluginUpdateSnapshot | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const busyRef = useRef(false);
+
+  const emitUpdateRefresh = (next: PluginUpdateSnapshot) => {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('ytm-plugin-update-refresh', { detail: next }));
+    }
+  };
+
+  const loadStatus = async () => {
+    setError('');
+    try {
+      const next = await call<[], PluginUpdateSnapshot>('get_plugin_update_status');
+      if (next && typeof next.currentVersion === 'string') {
+        setStatus(next);
+        emitUpdateRefresh(next);
+      }
+    } catch {
+      setError('Could not load update status. Please retry.');
+    }
+  };
+
+  useEffect(() => { void loadStatus(); }, []);
+
+  const togglePref = async (key: 'autoUpdate' | 'notifyUpdates', value: boolean) => {
+    if (!status || saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      const next = await call<[Record<string, boolean>], PluginUpdateSnapshot & { error?: string }>(
+        'set_plugin_update_settings',
+        { [key]: value }
+      );
+      if (next?.error) setError(next.error);
+      else if (next && typeof next.currentVersion === 'string') {
+        setStatus(next);
+        emitUpdateRefresh(next);
+      }
+    } catch {
+      setError('Could not save update preference.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const checkNow = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const next = await call<[], PluginUpdateSnapshot & { error?: string }>('check_plugin_updates');
+      if (next && typeof next.currentVersion === 'string') {
+        setStatus(next);
+        emitUpdateRefresh(next);
+      }
+    } catch {
+      setError('Could not check GitHub releases. Check your connection and retry.');
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const installAvailable = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const next = await call<[], PluginUpdateSnapshot & { error?: string }>('apply_plugin_update');
+      if (next && typeof next.currentVersion === 'string') {
+        setStatus(next);
+        emitUpdateRefresh(next);
+      }
+    } catch {
+      setError('Could not download plugin update. Please retry.');
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const statusText = () => {
+    if (busy) return t('updates.statusChecking');
+    if (!status) return t('common.loading');
+    if (status.status === 'staged_for_restart' && status.stagedVersion) {
+      return t('updates.statusStaged', { version: status.stagedVersion });
+    }
+    if (status.status === 'downloading') {
+      return t('updates.statusDownloading', { version: status.latestVersion || status.currentVersion });
+    }
+    if (status.status === 'checking') {
+      return t('updates.statusChecking');
+    }
+    if (status.status === 'update_available' && status.latestVersion && status.latestVersion !== status.currentVersion) {
+      return t('updates.statusAvailable', { version: status.latestVersion });
+    }
+    return t('updates.statusUpToDate');
+  };
+
+  const statusColor = status?.status === 'staged_for_restart'
+    ? '#86efac'
+    : status?.status === 'update_available' || status?.status === 'downloading'
+      ? '#93c5fd'
+      : '#cbd5e1';
+
+  return (
+    <div className="ytm-ui ytm-card ytm-settings" style={{ padding: 20 }}>
+      <ThemeScope />
+      <div className="ytm-eyebrow" style={{ marginBottom: 8 }}>{t('updates.title')}</div>
+      <div className="ytm-muted" style={{ fontSize: 12, lineHeight: 1.55, marginBottom: 14 }}>
+        {t('updates.description')}
+      </div>
+
+      <div className="ytm-update-status-card" style={{ padding: '14px 16px', marginBottom: 14, borderRadius: 16, background: 'rgba(255, 255, 255, 0.055)', border: '1px solid rgba(255, 255, 255, 0.09)' }}>
+        <div role="status" className="ytm-update-banner" style={{ fontSize: 13.5, fontWeight: 700, color: statusColor, marginBottom: 10, lineHeight: 1.4 }}>
+          {statusText()}
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10, fontSize: 12 }}>
+          <div>
+            <div className="ytm-muted" style={{ fontSize: 11 }}>{t('updates.installed')}</div>
+            <div style={{ fontWeight: 650, marginTop: 2 }}>{status?.currentVersion ? `v${status.currentVersion}` : '—'}</div>
+          </div>
+          <div>
+            <div className="ytm-muted" style={{ fontSize: 11 }}>{t('updates.audioEngine')}</div>
+            <div style={{ fontWeight: 650, marginTop: 2 }}>{status?.ytdlpVersion || '—'}</div>
+          </div>
+        </div>
+      </div>
+
+      {(error || status?.error) && (
+        <div role="alert" className="ytm-error" style={{ marginBottom: 12 }}>
+          {error || status?.error}
+        </div>
+      )}
+
+      {status && (
+        <>
+          <SettingsToggle
+            icon={<MdPublic size={18} aria-hidden="true" />}
+            label={t('updates.autoToggle')}
+            description={t('updates.autoHint')}
+            checked={status.autoUpdate}
+            disabled={saving || busy}
+            onChange={val => void togglePref('autoUpdate', val)}
+          />
+          <SettingsToggle
+            label={t('updates.notifyToggle')}
+            description={t('updates.notifyHint')}
+            checked={status.notifyUpdates}
+            disabled={saving}
+            onChange={val => void togglePref('notifyUpdates', val)}
+          />
+        </>
+      )}
+
+      {status?.status === 'update_available' && status.latestVersion && status.latestVersion !== status.currentVersion && (
+        <div style={{ marginTop: 8 }}>
+          <ButtonItem disabled={busy || saving} onClick={() => void installAvailable()}>
+            {busy ? t('common.loading') : t('updates.installNow', { version: status.latestVersion })}
+          </ButtonItem>
+        </div>
+      )}
+
+      <div style={{ marginTop: 6 }}>
+        <ButtonItem disabled={busy || saving} onClick={() => void checkNow()}>
+          {busy ? t('updates.statusChecking') : t('updates.checkNow')}
+        </ButtonItem>
+      </div>
+    </div>
+  );
+};
+
 const AuthContent = () => {
   const { t } = useI18n();
   const [authState, setAuthState] = useState<AuthState | null>(null);
@@ -339,6 +532,7 @@ export const SettingsPage = () => {
       { title: t('settings.cast'), content: <CastContent />, route: '/youtube-music-settings/cast', visible: true },
       { title: t('settings.notifications'), content: <NotificationsContent />, route: '/youtube-music-settings/notifications', visible: true },
       { title: t('settings.language'), content: <LanguageContent />, route: '/youtube-music-settings/language', visible: true },
+      { title: t('settings.updates'), content: <UpdatesContent />, route: '/youtube-music-settings/updates', visible: true },
     ]}
     />
   </Focusable>;

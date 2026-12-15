@@ -23,6 +23,7 @@ import { LyricsPanel, LYRICS_ROUTE } from './components/LyricsPage';
 import { LIBRARY_RETURN_EVENT, PLAYLIST_ROUTE, libraryReturnPending, consumeLibraryTabReturn, consumePlayerReturn } from './services/playlistNavigation';
 import { initAudio, destroyAudio, addTrackChangeListener, addQueueListener, getIsCastConnected } from './services/audioManager';
 import { initNotifications, registerNotificationPanel } from './services/notifications';
+import { addPluginUpdateListener, getCachedPluginUpdateStatus, initPluginUpdater } from './services/pluginUpdate';
 import { usePlayer } from './context/PlayerContext';
 import { useArtworkAccent, preloadArtworkPalette, artworkPaletteReady } from './services/artworkPalette';
 import { initI18nPreferences, useI18n } from './services/i18n';
@@ -116,11 +117,46 @@ const onSettingsClick = () => {
   Navigation.CloseSideMenus();
 };
 
+const SettingsGearButton = () => {
+  const [updateState, setUpdateState] = useState(getCachedPluginUpdateStatus);
+  useEffect(() => addPluginUpdateListener(setUpdateState), []);
+  const badgeColor = updateState?.status === 'staged_for_restart'
+    ? '#4ade80'
+    : updateState?.status === 'update_available'
+      ? '#60a5fa'
+      : '';
+  return (
+    <DialogButton
+      style={{ position: 'relative', height: '28px', width: '40px', minWidth: 0, padding: '10px 12px' }}
+      onClick={onSettingsClick}
+      onOKActionDescription="Settings"
+    >
+      <BsGearFill style={{ marginTop: '-4px', display: 'block' }} />
+      {badgeColor && (
+        <span
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            top: '5px',
+            right: '7px',
+            width: '7px',
+            height: '7px',
+            borderRadius: '999px',
+            background: badgeColor,
+            boxShadow: '0 0 0 1.5px rgba(15, 23, 32, 0.9)',
+          }}
+        />
+      )}
+    </DialogButton>
+  );
+};
+
 export default definePlugin(() => {
   void recoverFullscreenPower();
   const stopI18n = initI18nPreferences();
   installThemeStyles();
   const stopNotifications = initNotifications();
+  const stopPluginUpdater = initPluginUpdater();
   initAudio();
   warmPlayerState();
   let mounted=true;
@@ -161,13 +197,7 @@ export default definePlugin(() => {
         className={`${staticClasses.Title} ytm-plugin-title`}
       >
         <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', minWidth: 0 }} aria-label="YouTube Music"><SiYoutubemusic size={20} style={{ color: '#ff2c55', display: 'block', flexShrink: 0 }} /><svg viewBox="27.8 0 42.5 24" aria-hidden="true" style={{ display: 'block', height: '20px', width: 'auto', fill: '#f4f6fa', flexShrink: 0 }}><path d={MUSIC_WORDMARK_PATH} /></svg></div>
-        <DialogButton
-          style={{ height: '28px', width: '40px', minWidth: 0, padding: '10px 12px' }}
-          onClick={onSettingsClick}
-          onOKActionDescription="Settings"
-        >
-          <BsGearFill style={{ marginTop: '-4px', display: 'block' }} />
-        </DialogButton>
+        <SettingsGearButton />
       </Focusable>
     ),
     content: <Content />,
@@ -175,6 +205,7 @@ export default definePlugin(() => {
     onDismount() {
       mounted=false;
       void releaseFullscreenPower();
+      stopPluginUpdater();
       stopNotifications();
       stopI18n();
       stopPalettePreload();

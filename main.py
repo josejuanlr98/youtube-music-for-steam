@@ -20,14 +20,18 @@ if _PY_MODULES not in sys.path:
     sys.path.insert(0, _PY_MODULES)
 from ytm_audio_runtime import (
     AudioLookupError,
+    DIRECT_AUDIO_FORMAT,
     FALLBACK_FORMAT_SELECTOR,
     FALLBACK_PLAYER_CLIENTS,
+    PRIMARY_PLAYER_CLIENTS,
     audio_failure as _audio_failure,
     atomic_write,
     stage_extractor,
     check_for_update,
     audio_cookies,
+    extractor_version_string,
     is_recoverable_format_error,
+    probe_stream_url,
     ssl_context as _ssl_context,
 )
 BROWSER_AUTH_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "browser.json")
@@ -328,8 +332,72 @@ class Plugin:
         with open(CAST_SETTINGS_FILE, "w") as f:
             json.dump({"device_name": self.cast_device_name}, f)
 
+    def _get_plugin_updater(self):
+        updater = getattr(self, '_plugin_updater', None)
+        if updater is None:
+            from ytm_plugin_updater import PluginUpdateManager
+            updater = PluginUpdateManager(PLUGIN_DIR, decky.DECKY_PLUGIN_SETTINGS_DIR)
+            self._plugin_updater = updater
+        return updater
+
+    async def get_plugin_update_status(self):
+        ytdlp_path = YTDLP_BIN if os.path.exists(YTDLP_BIN) else YTDLP_BIN_SRC
+        return self._get_plugin_updater().get_status(ytdlp_path=ytdlp_path)
+
+    async def set_plugin_update_settings(self, settings):
+        if not isinstance(settings, dict):
+            return {"error": "Invalid update settings"}
+        updater = self._get_plugin_updater()
+        try:
+            trigger_download = updater.set_preferences(
+                auto_update=settings.get('autoUpdate'),
+                notify_updates=settings.get('notifyUpdates'),
+            )
+        except ValueError as err:
+            return {"error": str(err)}
+        if trigger_download:
+            threading.Thread(
+                target=updater.check_for_plugin_update,
+                kwargs={'force': True, 'install': True},
+                daemon=True,
+            ).start()
+        ytdlp_path = YTDLP_BIN if os.path.exists(YTDLP_BIN) else YTDLP_BIN_SRC
+        return updater.get_status(ytdlp_path=ytdlp_path)
+
+    async def check_plugin_updates(self, install_now=None):
+        updater = self._get_plugin_updater()
+        ytdlp_path = YTDLP_BIN if os.path.exists(YTDLP_BIN) else YTDLP_BIN_SRC
+        node_path = NODE_BIN if os.path.exists(NODE_BIN) else NODE_BIN_SRC
+        try:
+            await asyncio.to_thread(check_for_update, YTDLP_BIN, node_path, force=True)
+        except Exception:
+            pass
+        await asyncio.to_thread(updater.check_for_plugin_update, True, install_now)
+        return updater.get_status(ytdlp_path=ytdlp_path)
+
+    async def apply_plugin_update(self):
+        updater = self._get_plugin_updater()
+        ytdlp_path = YTDLP_BIN if os.path.exists(YTDLP_BIN) else YTDLP_BIN_SRC
+        await asyncio.to_thread(updater.check_for_plugin_update, True, True)
+        return updater.get_status(ytdlp_path=ytdlp_path)
+
+    async def ack_plugin_update_notification(self, version):
+        if not isinstance(version, str):
+            return {"error": "Invalid version"}
+        self._get_plugin_updater().ack_notification(version)
+        return {"success": True}
+
     async def _main(self):
         decky.logger.info("YouTube Music plugin loaded")
+        # Pre-import local py_modules into memory at startup so a background
+        # self-update writing newer files on disk for the next reboot never
+        # causes a mixed-version lazy import during the active session.
+        for _mod in ("ytm_firefox", "ytm_lyrics", "ytm_translation", "ytm_catalog", "ytm_plugin_updater"):
+            try:
+                __import__(_mod)
+            except Exception as _import_err:
+                decky.logger.warning(f"Preload {_mod} warning: {_import_err}")
+        self._get_plugin_updater()
         self._load_settings()
         await asyncio.to_thread(self._try_init_ytmusic)
         await self._start_cast_backend()
@@ -359,6 +427,7 @@ class Plugin:
             decky.logger.warning(f"Deferred Cast startup restart failed: {error}")
 
     async def _check_audio_updates(self):
+        first_cycle = True
         while True:
             try:
                 if self.node_process is not None and self.node_process.poll() is not None:
@@ -369,6 +438,15 @@ class Plugin:
                     decky.logger.info(f"Audio engine update: {status['status']} {status.get('version', status.get('error', ''))}")
             except Exception as error:
                 decky.logger.warning(f'Audio engine update could not run: {type(error).__name__}')
+            try:
+                if first_cycle:
+                    await asyncio.sleep(6)
+                    first_cycle = False
+                p_status = await asyncio.to_thread(self._get_plugin_updater().check_for_plugin_update)
+                if p_status.get('status') in ('update_available', 'staged_for_restart'):
+                    decky.logger.info(f"Plugin update state: {p_status.get('status')} ({p_status.get('latestVersion')})")
+            except Exception as error:
+                decky.logger.warning(f'Plugin update check could not run: {type(error).__name__}')
             await asyncio.sleep(3600)
 
     async def _start_cast_backend(self):
@@ -836,42 +914,50 @@ class Plugin:
                 '--no-progress',
                 '--print', 'urls',
             ]
-            command = list(base_args) + [
-                '-f', 'bestaudio[ext=m4a]/bestaudio',
-                '--no-playlist',
-                f'https://music.youtube.com/watch?v={video_id}',
-            ]
 
+            # Stage 1: Fast JS-less direct clients (visionos, ios_producer) without
+            # cookies. Avoids YouTube's 6-second c=TVHTML5 time-lock (HTTP 403 at 0ms
+            # in Chromium's <audio> tag) and requires no base.js download for 99.9% of songs.
+            primary_cmd = list(base_args) + [
+                '--extractor-args', PRIMARY_PLAYER_CLIENTS,
+                '-f', DIRECT_AUDIO_FORMAT,
+                '--no-playlist',
+                f'https://www.youtube.com/watch?v={video_id}',
+            ]
+            result = subprocess.run(primary_cmd, capture_output=True, text=True, env=env, timeout=25)
+            url = (result.stdout or '').strip().splitlines()[0] if (result.stdout or '').strip() else ''
+            if result.returncode == 0 and url.startswith('http') and probe_stream_url(url, allow_time_lock_wait=False):
+                decky.logger.info(f"Got verified streaming URL for {video_id}")
+                return url
+
+            # Stage 2: Authenticated / default-client fallback (for age-restricted,
+            # private uploads, members-only songs, or if JS-less clients change).
+            # Absorbs YouTube's 6s c=TVHTML5 time-lock via probe_stream_url before
+            # handing the URL to <audio>.
             with audio_cookies(BROWSER_AUTH_FILE) as cookies:
+                auth_cmd = list(base_args) + [
+                    '-f', DIRECT_AUDIO_FORMAT,
+                    '--no-playlist',
+                    f'https://music.youtube.com/watch?v={video_id}',
+                ]
                 if cookies:
                     offset = 1 if ytdlp else 3
-                    command[offset:offset] = ['--cookies', cookies]
-                result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=25)
-                url = (result.stdout or '').strip().splitlines()[0] if (result.stdout or '').strip() else ''
-                stderr_lower = (result.stderr or '').lower()
-                if (result.returncode != 0 or not url.startswith('http')) and is_recoverable_format_error(stderr_lower):
-                    if any(tok in stderr_lower for tok in ('signature', 'nsig', 'challenge', 'addondisposecallback')) and os.path.exists(YTDLP_BIN):
-                        threading.Thread(target=check_for_update, args=(YTDLP_BIN, node), kwargs={'force': True}, daemon=True).start()
-                    # Strip --cookies on fallback so JS-less clients (visionos, ios_producer)
-                    # are not skipped by yt-dlp's SUPPORTS_COOKIES filter when YouTube rolls
-                    # out SABR-only or new web player JS challenges.
-                    fallback_cmd = list(base_args) + [
-                        '--extractor-args', FALLBACK_PLAYER_CLIENTS,
-                        '-f', FALLBACK_FORMAT_SELECTOR,
-                        '--no-playlist',
-                        f'https://www.youtube.com/watch?v={video_id}',
-                    ]
-                    result = subprocess.run(fallback_cmd, capture_output=True, text=True, env=env, timeout=25)
-                    url = (result.stdout or '').strip().splitlines()[0] if (result.stdout or '').strip() else ''
+                    auth_cmd[offset:offset] = ['--cookies', cookies]
+                auth_result = subprocess.run(auth_cmd, capture_output=True, text=True, env=env, timeout=25)
+                auth_url = (auth_result.stdout or '').strip().splitlines()[0] if (auth_result.stdout or '').strip() else ''
+                stderr_combined = '\n'.join(filter(None, [auth_result.stderr, result.stderr]))
+                stderr_lower = stderr_combined.lower()
+                if any(tok in stderr_lower for tok in ('signature', 'nsig', 'challenge', 'addondisposecallback')) and os.path.exists(YTDLP_BIN):
+                    threading.Thread(target=check_for_update, args=(YTDLP_BIN, node), kwargs={'force': True}, daemon=True).start()
+                if auth_result.returncode == 0 and auth_url.startswith('http') and probe_stream_url(auth_url, allow_time_lock_wait=True):
+                    decky.logger.info(f"Got verified authenticated streaming URL for {video_id}")
+                    return auth_url
 
-            if result.returncode != 0 or not url or not url.startswith('http'):
-                failure = _audio_failure(result.stderr)
-                decky.logger.warning(f"Audio lookup failed for {video_id}: {failure.code if failure else 'VIDEO_UNAVAILABLE'}")
-                if failure:
-                    raise failure
-                return None
-            decky.logger.info(f"Got streaming URL for {video_id}")
-            return url
+            failure = _audio_failure(auth_result.stderr or result.stderr)
+            decky.logger.warning(f"Audio lookup failed for {video_id}: {failure.code if failure else 'VIDEO_UNAVAILABLE'}")
+            if failure:
+                raise failure
+            return None
         except subprocess.TimeoutExpired:
             raise AudioLookupError('Audio lookup timed out. Check your connection and retry.', 'AUDIO_TIMEOUT', True)
         except AudioLookupError:

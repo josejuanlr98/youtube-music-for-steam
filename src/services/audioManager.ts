@@ -34,13 +34,21 @@ let failedLocalTracks = 0;
 let skippingLocal = false;
 async function skipFailedLocalTrack() {
   if (skippingLocal || !currentTrack || stoppingAll || playbackSource !== 'local') return;
-  if (++failedLocalTracks > 5) { notifyPlaying(false); return; }
+  if (++failedLocalTracks > 5) {
+    notifyPlaybackError('Could not play audio stream from YouTube. Please retry.');
+    notifyPlaying(false);
+    return;
+  }
   skippingLocal = true;
   const generation = playbackGeneration;
   try {
   const result = await call<[string], TrackInfo & { stopped?:boolean; error?:string }>('skip_unplayable', currentTrack.videoId);
   if (generation !== playbackGeneration || stoppingAll) return;
-  if (result.stopped) { clearPlayback(); return; }
+  if (result.stopped) {
+    clearPlayback();
+    notifyPlaybackError('Could not play audio stream from YouTube. Please retry.');
+    return;
+  }
   if (result.error || !result.url) { notifyPlaybackError(result.error || 'Could not load audio. Please retry.'); notifyPlaying(false); return; }
   await loadAndPlay(result);
   } finally { skippingLocal = false; }
@@ -642,6 +650,8 @@ export function initAudio() {
     audioElement.style.display = 'none';
     document.body.appendChild(audioElement);
   }
+  (audioElement as HTMLAudioElement & { referrerPolicy?: string }).referrerPolicy = 'no-referrer';
+  audioElement.setAttribute?.('referrerpolicy', 'no-referrer');
   audioElement.removeEventListener('ended', onAudioEnded);
   audioElement.removeEventListener('error', onAudioError);
   audioElement.removeEventListener('pause', onAudioPause);

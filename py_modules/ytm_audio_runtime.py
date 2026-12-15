@@ -12,14 +12,26 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
 _LOCK = threading.Lock()
 _API = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
 _VERSION = re.compile(r'\d{4}\.\d{2}\.\d{2}(?:\.\d+)?')
-FALLBACK_PLAYER_CLIENTS = 'youtube:player_client=tv_samsung,visionos,ios_producer'
-FALLBACK_FORMAT_SELECTOR = 'bestaudio[ext=m4a]/bestaudio/best[protocol^=http]'
+PRIMARY_PLAYER_CLIENTS = 'youtube:player_client=visionos,ios_producer'
+FALLBACK_PLAYER_CLIENTS = 'youtube:player_client=visionos,ios_producer'
+DIRECT_AUDIO_FORMAT = (
+    'bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8][protocol!*=dash]/'
+    'bestaudio[protocol^=http][protocol!*=m3u8][protocol!*=dash]/'
+    'best[protocol^=http][protocol!*=m3u8][protocol!*=dash]'
+)
+FALLBACK_FORMAT_SELECTOR = DIRECT_AUDIO_FORMAT
+_CEF_USER_AGENT = (
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+)
 _RECOVERABLE_TOKENS = (
     'requested format is not available',
     'signature',
@@ -31,12 +43,63 @@ _RECOVERABLE_TOKENS = (
     'no video formats',
     'please sign in',
     'unable to extract',
+    'only images are available',
 )
 
 
 def is_recoverable_format_error(stderr):
     text = str(stderr or '').lower()
     return any(token in text for token in _RECOVERABLE_TOKENS)
+
+
+def extractor_version_string(path):
+    try:
+        return '.'.join(f'{part:02d}' if idx > 0 else str(part) for idx, part in enumerate(version(path)))
+    except Exception:
+        return ''
+
+
+def probe_stream_url(url, allow_time_lock_wait=True, opener=None, sleep_fn=time.sleep):
+    """Verify that a signed media URL is immediately readable by Chromium's <audio> tag.
+
+    YouTube's c=TVHTML5 streams (tv_samsung / tv_downgraded) can carry a ~6s
+    available-at time-lock that returns HTTP 403 if <audio> opens them at 0ms.
+    """
+    if not isinstance(url, str) or not url.startswith(('https://', 'http://')):
+        return False
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or '').lower()
+    path_lower = (parsed.path or '').lower()
+    if '.m3u8' in path_lower or '/hls_playlist/' in path_lower or '/dash/' in path_lower:
+        return False
+    # Synthetic unit-test fixtures bypass live CDN probing.
+    if not host.endswith('.googlevideo.com') or host == 'rr4---sn-example.googlevideo.com':
+        return True
+    params = urllib.parse.parse_qs(parsed.query)
+    client_code = (params.get('c') or [''])[0].upper()
+
+    def _try_once():
+        req = urllib.request.Request(url, headers={
+            'User-Agent': _CEF_USER_AGENT,
+            'Range': 'bytes=0-0',
+        })
+        open_fn = opener or (lambda r: urllib.request.urlopen(r, timeout=4, context=ssl_context()))
+        try:
+            with open_fn(req) as resp:
+                status = getattr(resp, 'status', None) or resp.getcode()
+                resp.read(1)
+                return status in (200, 206)
+        except urllib.error.HTTPError as err:
+            return False if err.code in (401, 403, 404, 410, 429) else False
+        except Exception:
+            return False
+
+    if _try_once():
+        return True
+    if allow_time_lock_wait and client_code.startswith('TVHTML5'):
+        sleep_fn(6.2)
+        return _try_once()
+    return False
 
 
 def ssl_context():

@@ -12,6 +12,7 @@ SOURCE_FILES = (
     "py_modules/ytm_translation.py",
     "py_modules/ytm_catalog.py",
     "py_modules/ytm_audio_runtime.py",
+    "py_modules/ytm_plugin_updater.py",
     "package.json",
     "pnpm-lock.yaml",
     "rollup.config.js",

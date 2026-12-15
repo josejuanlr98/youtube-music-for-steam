@@ -8,7 +8,7 @@ $PluginName = "YouTube Music"   # Must match plugin.json "name" exactly
 $ZipSlug   = "youtube-music-for-steam"  # Used for the output ZIP filename
 $NodeVersion = "v22.23.3"
 $NodeUrl = "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-linux-x64.tar.xz"
-$YtdlpVersion = "2026.11.23"
+$YtdlpVersion = "2026.12.12"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PythonModulesDir = Join-Path $ScriptDir "py_modules"

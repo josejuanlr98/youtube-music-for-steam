@@ -1,5 +1,15 @@
 # Historial de cambios
 
+## 0.8.0
+
+- Fix mid-December 2026 stream playback failures (`HTTP 403 Forbidden` on `googlevideo.com` in Chromium's `<audio>` element):
+  - Bundle verified official **yt-dlp 2026.12.12**.
+  - Switch primary extraction in both direct playback (`main.py`) and Cast (`backend/src/ytdlp.ts`) to a fast 2-stage verified pipeline: Stage 1 resolves direct progressive `audio/mp4` streams via JS-less clients (`visionos,ios_producer`) without YouTube's new 6-second `c=TVHTML5` (`tv_samsung` / `tv_downgraded`) time-lock, excludes unplayable `.m3u8` / `.mpd` manifests, and performs a 1-byte `Range: bytes=0-0` pre-flight check before handing the stream to `<audio>`. Stage 2 falls back to authenticated `--cookies` extraction (for age-restricted, private, or members-only songs) and automatically absorbs YouTube's 6-second `c=TVHTML5` delay until `Range: bytes=0-0` confirms `HTTP 200/206`.
+  - Set `referrerPolicy="no-referrer"` on the persistent `<audio>` element so Steam's internal `steamloopback.host` origin is never sent to media CDNs, and surface clear playback error alerts if a single-song stream fails after retry.
+- Add **Automatic Plugin Self-Updates from GitHub Releases** (`py_modules/ytm_plugin_updater.py`, `src/services/pluginUpdate.ts`, `Settings → Automatic Updates`):
+  - Periodically checks official stable releases on `josejuanlr98/youtube-music-for-steam`, notifies via Steam toast when a new version is available or ready, downloads & verifies `SHA256SUMS` in the background, preloads Python modules in RAM for active-session safety, and atomically installs updated files onto disk so the new version activates automatically on the next Steam Deck restart.
+  - Add a dedicated **Automatic Updates** section in Settings (localized across all 7 languages) showing installed plugin & `yt-dlp` versions, live update status, background auto-update & notification toggles, and a manual **Check for updates now** action, plus a status dot on the Settings gear icon.
+
 ## 0.7.9
 
 - Fix `"YouTube did not provide a compatible audio stream. Please retry"` (`AUDIO_LOOKUP_FAILED`) across both direct playback and Cast (GitHub Issue #4):

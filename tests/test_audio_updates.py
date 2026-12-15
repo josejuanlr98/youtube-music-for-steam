@@ -133,7 +133,7 @@ class AudioUpdateTests(unittest.TestCase):
         if not bundled.exists():
             self.skipTest('Runtime fetched by the packaging/CI smoke check')
         runtime.stage_extractor(bundled, self.path)
-        self.assertEqual(runtime.version(self.path), (2026, 11, 23))
+        self.assertEqual(runtime.version(self.path), (2026, 12, 12))
 
     def test_ssl_context_and_probe_strip_pyinstaller_env(self):
         ctx = runtime.ssl_context()
@@ -148,18 +148,50 @@ class AudioUpdateTests(unittest.TestCase):
         for key in ('PYTHONHOME', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR'):
             self.assertNotIn(key, captured_env)
 
+    def test_probe_stream_url_rejects_hls_and_absorbs_tvhtml5_time_lock(self):
+        self.assertFalse(runtime.probe_stream_url('https://manifest.googlevideo.com/api/manifest/hls_playlist/id/1/file/index.m3u8'))
+        attempts = []
+        sleeps = []
+        class FakeResp:
+            status = 206
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=1): return b'\x00'
+        def fake_opener(req):
+            attempts.append(req.headers.get('Range'))
+            if len(attempts) == 1:
+                import urllib.error
+                raise urllib.error.HTTPError(req.full_url, 403, 'Forbidden', {}, None)
+            return FakeResp()
+        tv_url = 'https://rr1---sn-realcdn.googlevideo.com/videoplayback?c=TVHTML5&itag=140'
+        self.assertFalse(runtime.probe_stream_url(tv_url, allow_time_lock_wait=False, opener=fake_opener, sleep_fn=sleeps.append))
+        attempts.clear()
+        self.assertTrue(runtime.probe_stream_url(tv_url, allow_time_lock_wait=True, opener=fake_opener, sleep_fn=sleeps.append))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(sleeps, [6.2])
+
     def test_direct_extraction_uses_imported_session_and_cleans_the_jar(self):
         from types import SimpleNamespace
         headers = self.path.with_name('browser.json'); headers.write_text(json.dumps({'cookie':'SID=synthetic'}))
         plugin = module.Plugin(); plugin._check_audio_runtime = Mock()
+        cookie_paths = []
+        calls = 0
         def extracted(command, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.assertNotIn('--cookies', command)
+                self.assertIn('youtube:player_client=visionos,ios_producer', command)
+                return SimpleNamespace(returncode=1, stdout='', stderr='ERROR: [youtube] song: Sign in to confirm your age')
             index = command.index('--cookies')
-            self.assertTrue(Path(command[index+1]).exists())
+            cookie_paths.append(Path(command[index+1]))
+            self.assertTrue(cookie_paths[-1].exists())
             self.assertNotIn('SID=synthetic', ' '.join(command))
             return SimpleNamespace(returncode=0, stdout='https://audio.test/stream', stderr='')
-        with patch.object(module, 'BROWSER_AUTH_FILE', str(headers)), patch.object(module, 'YTDLP_BIN', str(self.path)), patch.object(module.subprocess, 'run', side_effect=extracted) as run:
+        with patch.object(module, 'BROWSER_AUTH_FILE', str(headers)), patch.object(module, 'YTDLP_BIN', str(self.path)), patch.object(module.subprocess, 'run', side_effect=extracted):
             self.assertEqual(plugin._get_streaming_url('song'), 'https://audio.test/stream')
-        self.assertFalse(Path(run.call_args.args[0][2]).exists())
+        self.assertEqual(len(cookie_paths), 1)
+        self.assertFalse(cookie_paths[0].exists())
 
 
 class AudioFailurePlaybackTests(unittest.IsolatedAsyncioTestCase):
@@ -300,7 +332,7 @@ class AudioFailurePlaybackTests(unittest.IsolatedAsyncioTestCase):
         def fake_run(cmd, **kwargs):
             cmds.append(list(cmd))
             if len(cmds) == 1:
-                return SimpleNamespace(returncode=1, stdout='', stderr='WARNING: [youtube] song: Signature solving failed\nERROR: [youtube] song: Requested format is not available')
+                return SimpleNamespace(returncode=1, stdout='', stderr='ERROR: [youtube] song: Requested format is not available')
             return SimpleNamespace(returncode=0, stdout='https://audio.test/fallback-ok\n', stderr='')
         with tempfile.TemporaryDirectory() as tmp:
             fake_ytdlp = Path(tmp) / 'yt-dlp'
@@ -314,6 +346,6 @@ class AudioFailurePlaybackTests(unittest.IsolatedAsyncioTestCase):
                 url = plugin._get_streaming_url('song')
         self.assertEqual(url, 'https://audio.test/fallback-ok')
         self.assertEqual(len(cmds), 2)
-        self.assertIn('--cookies', cmds[0])
-        self.assertNotIn('--cookies', cmds[1])
-        self.assertIn('youtube:player_client=tv_samsung,visionos,ios_producer', cmds[1])
+        self.assertNotIn('--cookies', cmds[0])
+        self.assertIn('youtube:player_client=visionos,ios_producer', cmds[0])
+        self.assertIn('--cookies', cmds[1])
