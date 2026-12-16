@@ -168,6 +168,7 @@ class AudioUpdateTests(unittest.TestCase):
         attempts.clear()
         self.assertTrue(runtime.probe_stream_url(tv_url, allow_time_lock_wait=True, opener=fake_opener, sleep_fn=sleeps.append))
         self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], 'bytes=0-')
         self.assertEqual(sleeps, [6.2])
 
     def test_direct_extraction_uses_imported_session_and_cleans_the_jar(self):
@@ -181,7 +182,7 @@ class AudioUpdateTests(unittest.TestCase):
             calls += 1
             if calls == 1:
                 self.assertNotIn('--cookies', command)
-                self.assertIn('youtube:player_client=visionos,ios_producer', command)
+                self.assertIn('youtube:player_client=ios_producer,visionos', command)
                 return SimpleNamespace(returncode=1, stdout='', stderr='ERROR: [youtube] song: Sign in to confirm your age')
             index = command.index('--cookies')
             cookie_paths.append(Path(command[index+1]))
@@ -347,5 +348,15 @@ class AudioFailurePlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(url, 'https://audio.test/fallback-ok')
         self.assertEqual(len(cmds), 2)
         self.assertNotIn('--cookies', cmds[0])
-        self.assertIn('youtube:player_client=visionos,ios_producer', cmds[0])
+        self.assertIn('youtube:player_client=ios_producer,visionos', cmds[0])
         self.assertIn('--cookies', cmds[1])
+
+    async def test_stream_url_cache_uses_wall_clock_time_across_suspend(self):
+        plugin = module.Plugin()
+        plugin.ytmusic = Mock()
+        with patch.object(module.time, 'time', return_value=1000.0):
+            plugin._store_stream_url(plugin.ytmusic, 'wake-song', 'https://audio.test/before-sleep')
+            self.assertEqual(plugin._cached_stream_url('wake-song'), 'https://audio.test/before-sleep')
+        # After SteamOS wakes from S3 sleep 5 minutes later, stale IP-bound URL is discarded
+        with patch.object(module.time, 'time', return_value=1305.0):
+            self.assertIsNone(plugin._cached_stream_url('wake-song'))

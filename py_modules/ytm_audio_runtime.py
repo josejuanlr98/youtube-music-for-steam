@@ -20,8 +20,8 @@ import zipfile
 _LOCK = threading.Lock()
 _API = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
 _VERSION = re.compile(r'\d{4}\.\d{2}\.\d{2}(?:\.\d+)?')
-PRIMARY_PLAYER_CLIENTS = 'youtube:player_client=visionos,ios_producer'
-FALLBACK_PLAYER_CLIENTS = 'youtube:player_client=visionos,ios_producer'
+PRIMARY_PLAYER_CLIENTS = 'youtube:player_client=ios_producer,visionos'
+FALLBACK_PLAYER_CLIENTS = 'youtube:player_client=ios_producer,visionos'
 DIRECT_AUDIO_FORMAT = (
     'bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8][protocol!*=dash]/'
     'bestaudio[protocol^=http][protocol!*=m3u8][protocol!*=dash]/'
@@ -79,15 +79,18 @@ def probe_stream_url(url, allow_time_lock_wait=True, opener=None, sleep_fn=time.
     client_code = (params.get('c') or [''])[0].upper()
 
     def _try_once():
+        # Probe with open-ended Range: bytes=0- (matching Chromium's <audio> tag)
+        # rather than bytes=0-0, which c=VISIONOS tokens can answer with 206 even
+        # when open-ended streaming requests return HTTP 403 Forbidden.
         req = urllib.request.Request(url, headers={
             'User-Agent': _CEF_USER_AGENT,
-            'Range': 'bytes=0-0',
+            'Range': 'bytes=0-',
         })
         open_fn = opener or (lambda r: urllib.request.urlopen(r, timeout=4, context=ssl_context()))
         try:
             with open_fn(req) as resp:
                 status = getattr(resp, 'status', None) or resp.getcode()
-                resp.read(1)
+                resp.read(64)
                 return status in (200, 206)
         except urllib.error.HTTPError as err:
             return False if err.code in (401, 403, 404, 410, 429) else False

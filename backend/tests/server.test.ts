@@ -141,4 +141,16 @@ describe('Unlink receiver lifecycle', () => {
     await vi.advanceTimersByTimeAsync(90000);
     expect(mocks.clear).toHaveBeenCalledTimes(2);
   });
+
+  it('recreates and restarts the receiver automatically when yt-cast-receiver emits terminate', async () => {
+    const ctx = await context();
+    const crashedReceiver = mocks.receiver;
+    expect(ctx.isAdvertising()).toBe(true);
+    crashedReceiver.emit('terminate', new Error('RPC stream closed'));
+    expect(ctx.isAdvertising()).toBe(false);
+    expect(mocks.receiver).not.toBe(crashedReceiver);
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(mocks.start).toHaveBeenCalledTimes(2);
+    expect(ctx.isAdvertising()).toBe(true);
+  });
 });

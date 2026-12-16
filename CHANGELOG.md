@@ -1,5 +1,16 @@
 # Historial de cambios
 
+## 0.8.1
+
+- Fix phone/desktop **YouTube Music Cast connection & playback sync failures** (mid-December 2026 YouTube Lounge `screenIdSecret` enforcement):
+  - Extend the build-time `yt-cast-receiver` bundler patch (`scripts/cast_receiver_patch.mjs`, fail-closed at build time) to request screen IDs with `?enable_screen_id_secret_generation=true`, persist `{ screenId, screenIdSecret }` in `mdxContext`, automatically upgrade legacy secret-less `datastore.json` screen IDs (and self-heal stale stored screen IDs that fail `initSession`), and send `screenIdSecret` + `enforce_screen_id_secret_validation=true` on all Lounge `/bc/bind`, `register_pairing_code`, and `get_pairing_code` requests.
+  - Eliminate an upstream runaway retry loop in `yt-cast-receiver` `Session.end()` / `#refreshLoungeToken()` where a failed initial Lounge handshake attempted to send `LoungeScreenDisconnected` without `SID`/`gsessionid` and crashed on an undefined `oldRPC` connection, generating massive log files and preventing DIAL from starting on port 3000.
+  - Listen for `terminate` events and stopped receiver status in `backend/src/server.ts` so the Cast receiver automatically rebuilds and re-advertises after transient Wi-Fi or Lounge RPC drops.
+- Fix intermittent **first-attempt `"Could not play audio stream from YouTube. Please retry."`** errors:
+  - Prioritize `ios_producer` ahead of `visionos` (`youtube:player_client=ios_producer,visionos`) and upgrade pre-flight stream verification (`probe_stream_url` / `probeStreamUrl`) from 1-byte `Range: bytes=0-0` to open-ended `Range: bytes=0-` (matching Chromium's `<audio>` element), catching `c=VISIONOS` tokens that pass 1-byte probes with `HTTP 206` but fail open-ended streaming with `HTTP 403 Forbidden`.
+  - Guard `handleLocalError()` in `src/services/audioManager.ts` per `playbackGeneration` (and ignore benign `AbortError` interruptions) so Chromium firing both the media `error` event and rejecting `audioElement.play()` on a single failed stream attempt never burns the retry and prematurely skips/stops playback.
+  - Switch prefetched stream URL caching in `main.py` from `time.monotonic()` (which pauses during Linux S3 suspend on SteamOS) to wall-clock `time.time()` with a tighter 4-minute TTL (`240 s`), preventing stale IP-bound `googlevideo.com` URLs from being served after waking the Steam Deck from sleep.
+
 ## 0.8.0
 
 - Fix mid-December 2026 stream playback failures (`HTTP 403 Forbidden` on `googlevideo.com` in Chromium's `<audio>` element):

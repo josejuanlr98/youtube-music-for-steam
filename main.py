@@ -988,19 +988,22 @@ class Plugin:
 
     # ── Playback controls ──────────────────────────────────────────
 
-    def _cached_stream_url(self, video_id, max_age=600):
+    def _cached_stream_url(self, video_id, max_age=240):
         starts = getattr(self, '_playlist_start_urls', {})
         cached = starts.get(video_id)
-        if cached and cached[0] is self.ytmusic and time.monotonic() - cached[1] < max_age:
+        # Use wall-clock time.time() instead of time.monotonic(): on SteamOS (Linux),
+        # CLOCK_MONOTONIC pauses during S3 suspend, which otherwise serves stale IP-bound
+        # googlevideo URLs after waking from sleep.
+        if cached and cached[0] is self.ytmusic and 0 <= time.time() - cached[1] < max_age:
             return cached[2]
         return None
 
-    def _store_stream_url(self, client, video_id, url, max_age=600):
+    def _store_stream_url(self, client, video_id, url, max_age=240):
         if not url or not video_id or self.ytmusic is not client:
             return
-        now = time.monotonic()
+        now = time.time()
         starts = {k: v for k, v in getattr(self, '_playlist_start_urls', {}).items()
-                  if v[0] is client and now - v[1] < max_age}
+                  if v[0] is client and 0 <= now - v[1] < max_age}
         if len(starts) >= 16 and video_id not in starts:
             starts.pop(next(iter(starts)))
         starts[video_id] = (client, now, url)
@@ -1063,7 +1066,7 @@ class Plugin:
             "queueLength": len(self.queue),
         }
 
-    async def _resolve_stream_url(self, video_id, max_age=600):
+    async def _resolve_stream_url(self, video_id, max_age=240):
         """Resolve a streaming URL using cache or sharing an in-flight extraction task."""
         cached = self._cached_stream_url(video_id, max_age=max_age)
         if cached:
@@ -1078,7 +1081,7 @@ class Plugin:
             async def fetch():
                 url = await asyncio.to_thread(self._get_streaming_url, video_id)
                 if url and self.ytmusic is client:
-                    self._store_stream_url(client, video_id, url, max_age=max(600, max_age))
+                    self._store_stream_url(client, video_id, url, max_age=max(240, max_age))
                 return url
             task = asyncio.create_task(fetch())
             inflight[key] = task
@@ -1120,6 +1123,9 @@ class Plugin:
         if 0 <= self.queue_position < len(self.queue):
             vid = self.queue[self.queue_position].get('videoId')
             getattr(self, '_playlist_start_urls', {}).pop(vid, None)
+            inflight = getattr(self, '_inflight_url_tasks', None)
+            if inflight:
+                inflight.pop((id(self.ytmusic), vid), None)
         return await self.jump_to_queue(self.queue_position)
 
     async def resume(self):
@@ -2130,17 +2136,17 @@ class Plugin:
             video_id = tracks[start_index]['videoId']
             cached_start = starts.get(video_id)
             try:
-                url = (cached_start[2] if cached_start and cached_start[0] is client and time.monotonic() - cached_start[1] < 60
+                url = (cached_start[2] if cached_start and cached_start[0] is client and 0 <= time.time() - cached_start[1] < 60
                        else await asyncio.to_thread(self._get_streaming_url, video_id))
             except AudioLookupError as error:
                 return error.result()
             if self.queue is not original_queue or self.queue != snapshot or self.ytmusic is not client:
                 return {'error': 'Playback changed while loading.'}
             if url:
-                starts = {key:value for key,value in starts.items() if value[0] is client and time.monotonic() - value[1] < 60}
+                starts = {key:value for key,value in starts.items() if value[0] is client and 0 <= time.time() - value[1] < 60}
                 if len(starts) >= 12:
                     starts.pop(next(iter(starts)))
-                starts[video_id] = (client, time.monotonic(), url)
+                starts[video_id] = (client, time.time(), url)
                 self._playlist_start_urls = starts
                 break
             failed_ids.append(tracks[start_index]['videoId'])

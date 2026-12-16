@@ -27,7 +27,7 @@ export const DIRECT_AUDIO_FORMAT =
   'bestaudio[protocol^=http][protocol!*=m3u8][protocol!*=dash]/' +
   'best[protocol^=http][protocol!*=m3u8][protocol!*=dash]';
 
-export const PRIMARY_PLAYER_CLIENTS = 'youtube:player_client=visionos,ios_producer';
+export const PRIMARY_PLAYER_CLIENTS = 'youtube:player_client=ios_producer,visionos';
 
 const CEF_USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -54,9 +54,11 @@ export async function probeStreamUrl(url: string, allowTimeLockWait = true): Pro
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
     try {
+      // Match Chromium <audio>'s open-ended Range: bytes=0- request so tokens
+      // that allow 1-byte probes (bytes=0-0) but 403 on open-ended streaming are caught.
       const res = await fetch(url, {
         method: 'GET',
-        headers: { 'User-Agent': CEF_USER_AGENT, Range: 'bytes=0-0' },
+        headers: { 'User-Agent': CEF_USER_AGENT, Range: 'bytes=0-' },
         signal: controller.signal,
       });
       const ok = res.status === 200 || res.status === 206;

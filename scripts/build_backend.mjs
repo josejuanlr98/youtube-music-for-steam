@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { persistentDialIdentity } from './cast_receiver_patch.mjs';
+import { persistentDialIdentity, loungeScreenSecretPatch } from './cast_receiver_patch.mjs';
 
 await build({
   entryPoints: ['backend/src/server.ts'],
@@ -8,6 +8,6 @@ await build({
   format: 'cjs',
   outfile: 'backend/out/server.cjs',
   external: ['bufferutil', 'utf-8-validate'],
-  plugins: [persistentDialIdentity],
+  plugins: [persistentDialIdentity, loungeScreenSecretPatch],
   logLevel: 'info',
 });

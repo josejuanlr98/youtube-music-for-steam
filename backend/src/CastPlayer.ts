@@ -473,7 +473,7 @@ export class CastPlayer extends Player {
 
   private resolveTrackAudio(videoId: string): Promise<AudioInfo> {
     const cached = this.prefetchedAudio.get(videoId);
-    if (cached && Date.now() - cached.time < 600000) return Promise.resolve(cached.info);
+    if (cached && Date.now() - cached.time >= 0 && Date.now() - cached.time < 240000) return Promise.resolve(cached.info);
     const inflight = this.prefetchingPromises.get(videoId);
     if (inflight) return inflight;
     const task = Promise.resolve(extractAudioInfo(videoId, this.ytdlpPath)).then(info => {

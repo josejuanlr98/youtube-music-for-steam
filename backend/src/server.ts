@@ -101,6 +101,16 @@ async function main() {
     if (shuttingDown) return;
     const shouldRun = !!currentNetwork && trustedNetworks.includes(currentNetwork.name);
 
+    // Self-heal if the underlying yt-cast-receiver instance stopped on a
+    // transient Lounge/RPC error while our local flag still says advertising.
+    if (advertising && typeof (receiver as any).status === 'string' && (receiver as any).status === 'stopped') {
+      console.warn('[YTCast] Reconcile detected stopped receiver instance; recreating before restart');
+      advertising = false;
+      boundNetworkUuid = null;
+      receiver = createReceiver();
+      attachReceiverEvents(receiver);
+    }
+
     // Case 0: advertising on a different network than current — rebind.
     // Fires when switching between two trusted networks; without this,
     // SSDP keeps broadcasting on the old interface.
@@ -118,7 +128,15 @@ async function main() {
     // 10s on the network poll, so steady-state silence is the goal.
     if (shouldRun && !advertising) {
       console.log(`[YTCast] Reconcile: starting receiver on "${currentNetwork?.name}"`);
-      await receiver.start();
+      try {
+        await receiver.start();
+      } catch (err) {
+        // Rebuild a clean receiver instance so failed partial session state
+        // cannot poison the next network-poll retry.
+        receiver = createReceiver();
+        attachReceiverEvents(receiver);
+        throw err;
+      }
       advertising = true;
       boundNetworkUuid = currentNetwork!.uuid;
       console.log('[YTCast] Cast receiver advertising');
@@ -381,6 +399,15 @@ async function main() {
     target.on('senderConnect', (sender: any) => { if (!shuttingDown && target === receiver) onSenderConnect(sender); });
     target.on('senderDisconnect', (sender: any, implicit: boolean) => { if (!shuttingDown && target === receiver) onSenderDisconnect(sender, implicit); });
     target.on('error', (error: Error) => { if (!shuttingDown && target === receiver) onReceiverError(error); });
+    target.on('terminate', (error: Error) => {
+      if (shuttingDown || target !== receiver) return;
+      console.warn('[YTCast] Receiver terminated unexpectedly; scheduling recovery:', error?.message || error);
+      advertising = false;
+      boundNetworkUuid = null;
+      receiver = createReceiver();
+      attachReceiverEvents(receiver);
+      setTimeout(() => { if (!shuttingDown && !advertising) void safeReconcile(); }, 1500);
+    });
   };
   attachReceiverEvents(receiver);
 

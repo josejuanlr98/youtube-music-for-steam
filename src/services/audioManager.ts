@@ -30,6 +30,7 @@ let localManualPlayback = false;
 let prefetchedForVideoId: string | null = null;
 let deepPrefetchedForVideoId: string | null = null;
 let retryInFlight = false;
+let handledErrorGeneration = 0;
 let failedLocalTracks = 0;
 let skippingLocal = false;
 async function skipFailedLocalTrack() {
@@ -248,6 +249,7 @@ function notifyTrack(track: TrackInfo | null) {
 /** Metadata may only be cleared after the media element has been silenced. */
 function clearPlayback() {
   playbackGeneration++;
+  handledErrorGeneration = 0;
   playbackSource = null; castPlaybackId = null; pendingCastEnded = false; trackStreamReady = false;
   stopCastProgress();
   notifyPlaying(false);
@@ -587,7 +589,8 @@ async function handleLocalTrackEnded() {
   } catch { notifyPlaying(false); }
 }
 async function handleLocalError() {
-  if (retryInFlight || !currentTrack) return;
+  if (retryInFlight || !currentTrack || handledErrorGeneration === playbackGeneration) return;
+  handledErrorGeneration = playbackGeneration;
   if (localRetryId === currentTrack.videoId) { await skipFailedLocalTrack().catch(() => notifyPlaying(false)); return; }
   retryInFlight = true;
   localRetryId = currentTrack.videoId;
@@ -632,10 +635,13 @@ async function loadAndPlay(track: TrackInfo, retry = false, manual = false) {
     }
   } catch (e) {
     if (generation !== playbackGeneration) return;
-    console.error('[YTM] play failed:', e);
+    const errName = (e as { name?: string })?.name;
+    const errMsg = (e as { message?: string })?.message || String(e);
+    console.error('[YTM] play failed:', errName || 'Error', errMsg, audioElement?.error?.code ?? '');
     notifyPlaying(false);
-    // Retry once, then skip; defer until an ongoing retry releases its guard.
-    if ((e as { name?:string })?.name !== 'NotAllowedError') setTimeout(() => {
+    // Retry once, then skip; ignore benign play() aborts/autoplay policy blocks,
+    // and ensure a single generation never triggers handleLocalError twice.
+    if (errName !== 'NotAllowedError' && errName !== 'AbortError') setTimeout(() => {
       if (generation === playbackGeneration && !stoppingAll) void handleLocalError();
     }, 0);
   } finally { clearTimeout(deadline); }
@@ -669,6 +675,9 @@ export function destroyAudio() {
   playbackErrorListeners = [];
   playbackError = '';
   playbackGeneration++;
+  handledErrorGeneration = 0;
+  retryInFlight = false;
+  localRetryId = null;
   stopCastProgress();
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
