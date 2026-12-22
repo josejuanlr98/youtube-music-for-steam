@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import sys
@@ -176,6 +177,79 @@ class PluginUpdaterTests(unittest.IsolatedAsyncioTestCase):
             st3 = await plugin.apply_plugin_update()
             self.assertEqual(st3['status'], 'staged_for_restart')
             self.assertEqual(st3['stagedVersion'], '0.8.3')
+
+    def test_decky_root_owned_plugin_dir_and_readonly_plugin_json_succeed(self):
+        # Reproduce Decky Loader's exact filesystem layout on SteamOS:
+        # - subdirectories (dist/, backend/out/, bin/) are writable by `deck`
+        # - root-level main.py, package.json, LICENSE are writable in-place by `deck`
+        # - plugin.json is owned by root:root (read-only to `deck`, 0o444)
+        # - top-level plugin_dir is owned by root:root 0755 (non-writable directory
+        #   to `deck`, simulated via 0o555 for non-root user)
+        for sub in ('dist', 'backend/out', 'bin', 'py_modules'):
+            (self.plugin_dir / sub).mkdir(parents=True, exist_ok=True)
+        (self.plugin_dir / 'LICENSE').write_text('BSD-3-Clause old\n', encoding='utf-8')
+        (self.plugin_dir / 'dist/index.js').write_text('// old 0.8.0\n', encoding='utf-8')
+        (self.plugin_dir / 'backend/out/server.cjs').write_text('// old backend\n', encoding='utf-8')
+        (self.plugin_dir / 'bin/node').write_bytes(b'\x7fELF-linux-node-runtime-binary')
+        (self.plugin_dir / 'bin/node').chmod(0o755)
+        (self.plugin_dir / 'bin/yt-dlp').write_bytes(make_fake_ytdlp('2026.11.23'))
+        (self.plugin_dir / 'bin/yt-dlp').chmod(0o755)
+        (self.plugin_dir / 'plugin.json').write_text(
+            json.dumps({'name': 'YouTube Music', 'author': 'josejuanlr98', 'flags': ['_root'], 'api_version': 1}),
+            encoding='utf-8',
+        )
+        node_inode_before = (self.plugin_dir / 'bin/node').stat().st_ino
+
+        def restore_perms():
+            try:
+                self.plugin_dir.chmod(0o755)
+                (self.plugin_dir / 'plugin.json').chmod(0o644)
+            except OSError:
+                pass
+
+        self.addCleanup(restore_perms)
+        (self.plugin_dir / 'plugin.json').chmod(0o444)
+        self.plugin_dir.chmod(0o555)
+
+        if os.geteuid() == 0:
+            self.skipTest('Non-root POSIX directory permission semantics require unprivileged uid')
+
+        # Updated release changes publish description in plugin.json + updates LICENSE, main.py, dist, backend, yt-dlp
+        updated_plugin_json = json.dumps({
+            'name': 'YouTube Music',
+            'author': 'josejuanlr98',
+            'flags': ['_root'],
+            'api_version': 1,
+            'publish': {'description': 'Updated description'},
+        }).encode('utf-8')
+        zip_082 = make_release_zip('0.8.2', extra_files={
+            'plugin.json': updated_plugin_json,
+            'LICENSE': b'BSD-3-Clause updated\n',
+        })
+        mgr = PluginUpdateManager(self.plugin_dir, self.settings_dir, download_fn=self._mock_github('0.8.2', zip_bytes=zip_082))
+        status = mgr.check_for_plugin_update(force=True, now=400000)
+        self.assertEqual(status['status'], 'staged_for_restart', f"Unexpected error: {status.get('error')}")
+        self.assertEqual(status['error'], '')
+        self.assertEqual(status['stagedVersion'], '0.8.2')
+        self.assertEqual(json.loads((self.plugin_dir / 'package.json').read_text())['version'], '0.8.2')
+        self.assertIn('version 0.8.2', (self.plugin_dir / 'main.py').read_text())
+        self.assertEqual((self.plugin_dir / 'LICENSE').read_text(), 'BSD-3-Clause updated\n')
+        self.assertIn('0.8.2', (self.plugin_dir / 'dist/index.js').read_text())
+        # Identical 124MB-equivalent bin/node should not have been rewritten
+        self.assertEqual((self.plugin_dir / 'bin/node').stat().st_ino, node_inode_before)
+
+        # However, if a release attempts to escalate plugin.json flags while plugin.json is root-owned, fail closed
+        escalated_plugin_json = json.dumps({
+            'name': 'YouTube Music',
+            'author': 'josejuanlr98',
+            'flags': ['root'],
+            'api_version': 1,
+        }).encode('utf-8')
+        zip_083 = make_release_zip('0.8.3', extra_files={'plugin.json': escalated_plugin_json})
+        mgr2 = PluginUpdateManager(self.plugin_dir, self.settings_dir, download_fn=self._mock_github('0.8.3', zip_bytes=zip_083))
+        status2 = mgr2.check_for_plugin_update(force=True, now=410000)
+        self.assertNotEqual(status2['status'], 'staged_for_restart')
+        self.assertIn('PermissionError', status2['error'])
 
 
 if __name__ == '__main__':

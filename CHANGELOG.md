@@ -1,5 +1,14 @@
 # Historial de cambios
 
+## 0.8.2
+
+- Restore **progress & volume slider artwork coloring on SteamOS 3.9.10+ (`20261217.1`)** (`src/components/VolumeSlider.tsx`):
+  - Valve's December 2026 Steam client CSS module update removed `gamepadSliderClasses.SliderTrack` (`undefined`, which previously emitted `.ytm-compact-slider .undefined`) and changed `gamepadSliderClasses.SliderHandle` / `SliderHandleContainer` to space-separated multi-class strings (e.g. `"_1MCEBwX9aDk- IbP2BX0EgtE-"`), breaking single-class string interpolation.
+  - Apply `--left-track-color` and `--colored-toggles-main-color` across `.ytm-compact-slider, .ytm-compact-slider *` so hashed internal track elements inherit the cover-derived accent color regardless of Steam client class renames, and split/CSS-escape multi-class `SliderHandle` and `SliderHandleContainer > *` tokens into individual valid selectors for the light detail-tinted slider thumb.
+- Fix **`Could not update plugin (PermissionError).`** during automatic and manual GitHub self-updates (`py_modules/ytm_plugin_updater.py`):
+  - Decky Loader installs the top-level plugin folder (`/home/deck/homebrew/plugins/YouTube Music`) and `plugin.json` as `root:root` (`0755`) while running unprivileged plugins as user `deck` (`_root`), causing temp-file creation (`.<file>.upd.<pid>`) and `os.replace()` in the top-level folder to fail with `PermissionError` even though subdirectories (`dist/`, `backend/`, `bin/`, `py_modules/`) and root files (`main.py`, `package.json`, `LICENSE`) are owned and writable by `deck:deck`.
+  - Skip rewriting files whose on-disk bytes already match the verified archive (also avoiding unnecessary 125 MB `bin/node` writes), keep atomic `os.replace()` for all writable subdirectories and ELF binaries, fall back to `fsync`-backed in-place writes for `deck`-writable top-level text files (`main.py`, `package.json`, `LICENSE`) when the parent directory is `root:root`, tolerate `PermissionError` on `root`-owned `plugin.json` when structural loader fields (`name`, `api_version`, `flags`) are unchanged, and stage `package.json` last so the installed version marker only advances after all files are written.
+
 ## 0.8.1
 
 - Fix phone/desktop **YouTube Music Cast connection & playback sync failures** (mid-December 2026 YouTube Lounge `screenIdSecret` enforcement):

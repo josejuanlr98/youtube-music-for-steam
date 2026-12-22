@@ -93,6 +93,40 @@ def _safe_chown(path, uid, gid):
         pass
 
 
+def _files_equal(path_a, path_b):
+    try:
+        st_a = os.stat(path_a, follow_symlinks=False)
+        st_b = os.stat(path_b, follow_symlinks=False)
+        if not stat.S_ISREG(st_a.st_mode) or not stat.S_ISREG(st_b.st_mode):
+            return False
+        if st_a.st_size != st_b.st_size:
+            return False
+        with open(path_a, 'rb') as fa, open(path_b, 'rb') as fb:
+            while True:
+                ba = fa.read(262144)
+                bb = fb.read(262144)
+                if ba != bb:
+                    return False
+                if not ba:
+                    return True
+    except OSError:
+        return False
+
+
+def _plugin_json_compatible(existing_path, candidate_path):
+    try:
+        old_meta = json.loads(Path(existing_path).read_text(encoding='utf-8'))
+        new_meta = json.loads(Path(candidate_path).read_text(encoding='utf-8'))
+        if not isinstance(old_meta, dict) or not isinstance(new_meta, dict):
+            return False
+        for key in ('name', 'api_version', 'flags'):
+            if old_meta.get(key) != new_meta.get(key):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 class PluginUpdateManager:
     def __init__(self, plugin_dir, settings_dir, download_fn=None):
         self.plugin_dir = Path(plugin_dir).resolve()
@@ -386,24 +420,38 @@ class PluginUpdateManager:
             ytdlp_version(staging_root / 'bin/yt-dlp')
 
             uid = gid = None
-            try:
-                st = os.stat(self.plugin_dir)
-                uid, gid = getattr(st, 'st_uid', None), getattr(st, 'st_gid', None)
-            except OSError:
-                pass
+            for owner_probe in (self.plugin_dir / 'main.py', self.settings_dir, self.plugin_dir):
+                try:
+                    st = os.stat(owner_probe)
+                    uid, gid = getattr(st, 'st_uid', None), getattr(st, 'st_gid', None)
+                    break
+                except OSError:
+                    continue
 
             try:
                 old_manifest = set(json.loads(self.manifest_path.read_text(encoding='utf-8')))
             except Exception:
                 old_manifest = set()
 
-            # Atomically replace each file into plugin_dir so open files or running
-            # code in the current session are never truncated in-place.
-            for rel in sorted(extracted_rel_paths):
+            # Stage package.json last so the on-disk version marker only advances
+            # after every code, asset, and runtime file has been written cleanly.
+            ordered_paths = sorted(extracted_rel_paths, key=lambda p: (p == 'package.json', p))
+            for rel in ordered_paths:
                 src_file = staging_root / rel
                 dst_file = (self.plugin_dir / rel).resolve()
                 if not dst_file.is_relative_to(self.plugin_dir):
                     raise ValueError('Destination path escaped plugin directory')
+                is_exec = rel in EXECUTABLE_FILES
+                mode = 0o755 if is_exec else 0o644
+                if _files_equal(src_file, dst_file):
+                    if is_exec:
+                        try:
+                            cur_mode = os.stat(dst_file, follow_symlinks=False).st_mode
+                            if (cur_mode & 0o111) != 0o111:
+                                os.chmod(dst_file, mode)
+                        except OSError:
+                            pass
+                    continue
                 if not dst_file.parent.exists():
                     dst_file.parent.mkdir(parents=True, exist_ok=True)
                     try:
@@ -414,19 +462,38 @@ class PluginUpdateManager:
                 tmp_dst = dst_file.parent / f'.{dst_file.name}.upd.{os.getpid()}'
                 try:
                     shutil.copyfile(src_file, tmp_dst)
-                    mode = 0o755 if rel in EXECUTABLE_FILES else 0o644
                     try:
                         os.chmod(tmp_dst, mode)
                     except OSError:
                         pass
                     _safe_chown(tmp_dst, uid, gid)
                     os.replace(tmp_dst, dst_file)
-                finally:
-                    if tmp_dst.exists():
+                except PermissionError:
+                    # Decky Loader owns the top-level plugin folder and plugin.json
+                    # as root:root 0755 while running unprivileged plugins as `deck`.
+                    # Creating temp files in plugin_dir root raises PermissionError,
+                    # whereas subdirectories are owned by `deck:deck` and existing
+                    # root-level files (main.py, package.json, LICENSE) are writable
+                    # in-place by `deck`.
+                    if rel == 'plugin.json' and dst_file.is_file() and not dst_file.is_symlink() and _plugin_json_compatible(dst_file, src_file):
+                        pass
+                    elif not is_exec and dst_file.is_file() and not dst_file.is_symlink():
+                        with open(src_file, 'rb') as src_f, open(dst_file, 'wb') as dst_f:
+                            shutil.copyfileobj(src_f, dst_f, length=262144)
+                            dst_f.flush()
+                            os.fsync(dst_f.fileno())
                         try:
-                            tmp_dst.unlink()
+                            os.chmod(dst_file, mode)
                         except OSError:
                             pass
+                    else:
+                        raise
+                finally:
+                    try:
+                        if tmp_dst.exists():
+                            tmp_dst.unlink()
+                    except OSError:
+                        pass
 
             new_set = set(extracted_rel_paths)
             for stale_rel in sorted(old_manifest - new_set):

@@ -19,15 +19,66 @@ const loadStoredVolume = (): number | null => {
 };
 let cachedVolume: number | null = loadStoredVolume();
 
+function splitCssClasses(raw?: unknown): string[] {
+  return typeof raw === 'string'
+    ? raw.trim().split(/\s+/).filter(Boolean)
+    : [];
+}
+
+function escapeCssIdent(ident: string): string {
+  let out = '';
+  for (let i = 0; i < ident.length; i++) {
+    const ch = ident[i];
+    const code = ident.charCodeAt(i);
+    if (code === 0) {
+      out += '\uFFFD';
+    } else if (
+      (code >= 0x01 && code <= 0x1f) ||
+      code === 0x7f ||
+      (i === 0 && code >= 0x30 && code <= 0x39) ||
+      (i === 1 && code >= 0x30 && code <= 0x39 && ident.charCodeAt(0) === 0x2d)
+    ) {
+      out += `\\${code.toString(16)} `;
+    } else if (i === 0 && ident.length === 1 && code === 0x2d) {
+      out += `\\${ch}`;
+    } else if (i === 1 && code === 0x2d && ident.charCodeAt(0) === 0x2d) {
+      out += `\\${ch}`;
+    } else if (
+      code >= 0x80 ||
+      code === 0x2d ||
+      code === 0x5f ||
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a)
+    ) {
+      out += ch;
+    } else {
+      out += `\\${ch}`;
+    }
+  }
+  return out;
+}
+
 // Keep Decky's SliderField so left/right on the gamepad changes the value.
 // The wrapper only removes the stock Quick Access minimum width and padding.
 export const PaddedSlider = (props: SliderFieldProps) => {
   const ref = useRef<HTMLDivElement>(null);
-  // Steam uses a track pseudo-element in some builds and a handle in others.
+  // SteamOS 3.9.10+ dropped gamepadSliderClasses.SliderTrack and returns
+  // space-separated multi-class strings for SliderHandle / SliderHandleContainer.
+  const sliderClasses = gamepadSliderClasses as Record<string, string | undefined> | undefined;
+  const trackClasses = splitCssClasses(sliderClasses?.SliderTrack).map(escapeCssIdent);
+  const handleClasses = splitCssClasses(sliderClasses?.SliderHandle).map(escapeCssIdent);
+  const handleContainerClasses = splitCssClasses(sliderClasses?.SliderHandleContainer).map(escapeCssIdent);
+  const trackSelectors = [
+    '.ytm-compact-slider',
+    '.ytm-compact-slider *',
+    ...trackClasses.map(cls => `.ytm-compact-slider .${cls}`),
+  ].join(',');
   const handles = [
-    gamepadSliderClasses?.SliderHandle && `.ytm-player-view .ytm-compact-slider .${gamepadSliderClasses.SliderHandle}`,
-    gamepadSliderClasses?.SliderTrack && `.ytm-player-view .ytm-compact-slider .${gamepadSliderClasses.SliderTrack}::after`,
-  ].filter(Boolean).join(',');
+    ...handleClasses.map(cls => `.ytm-player-view .ytm-compact-slider .${cls}`),
+    ...handleContainerClasses.map(cls => `.ytm-player-view .ytm-compact-slider .${cls} > *`),
+    ...trackClasses.map(cls => `.ytm-player-view .ytm-compact-slider .${cls}::after`),
+  ].join(',');
   useEffect(() => {
     if (!ref.current) return;
     const firstChild = ref.current.lastElementChild as HTMLElement | null;
@@ -44,7 +95,7 @@ export const PaddedSlider = (props: SliderFieldProps) => {
     });
   }, []);
   return <div ref={ref} className="ytm-compact-slider" style={{ width:'100%', minWidth:0, maxWidth:'100%', borderRadius:8 }}>
-    <style>{`.ytm-compact-slider .${gamepadSliderClasses?.SliderTrack} { --left-track-color:rgb(var(--ytm-cover-accent,78,108,132)) !important; --colored-toggles-main-color:rgb(var(--ytm-cover-accent,78,108,132)) !important; }`}</style>
+    <style>{`${trackSelectors} { --left-track-color:rgb(var(--ytm-cover-accent,78,108,132)) !important; --colored-toggles-main-color:rgb(var(--ytm-cover-accent,78,108,132)) !important; }`}</style>
     {handles && <style>{`${handles} { background:var(--ytm-detail-color,rgb(198,210,223)) !important; border-color:var(--ytm-detail-color,rgb(198,210,223)) !important; }`}</style>}
     <SliderField {...props} />
   </div>;
